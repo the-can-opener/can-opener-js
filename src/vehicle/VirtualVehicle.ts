@@ -23,7 +23,7 @@ import type {
 import { SignalProtocolError, VirtualVehicleError } from "../errors.js";
 import type { CapabilityRegistry } from "../profile/CapabilityRegistry.js";
 import { decodeField } from "../profile/decode.js";
-import { applyValueNormalization } from "../profile/normalize.js";
+import { applyValueNormalization, isWithinNumericConstraints } from "../profile/normalize.js";
 import { ProfileLoader } from "../profile/ProfileLoader.js";
 import type {
   ActionRunResult,
@@ -431,8 +431,13 @@ export class VirtualVehicle {
         name: monitor.name,
         canId,
         ...bus,
-        decode: (frame) =>
-          (frame.dlc ?? frame.data.length) < length ? undefined : decodeField(frame.data, decode),
+        decode: (frame) => {
+          if ((frame.dlc ?? frame.data.length) < length) {
+            return undefined;
+          }
+          const value = decodeField(frame.data, decode);
+          return isWithinNumericConstraints(value, monitor.constraints) ? value : undefined;
+        },
       };
     }
 
@@ -441,8 +446,14 @@ export class VirtualVehicle {
       name: monitor.name,
       canId: signal.canId,
       ...bus,
-      decode: (frame) =>
-        applyValueNormalization(decodeDbcSignal(frame, signal, monitor.value), monitor.normalize, signal.unit),
+      decode: (frame) => {
+        const value = applyValueNormalization(
+          decodeDbcSignal(frame, signal, monitor.value),
+          monitor.normalize,
+          signal.unit,
+        );
+        return isWithinNumericConstraints(value, monitor.constraints) ? value : undefined;
+      },
     };
   }
 }

@@ -101,8 +101,56 @@ function groupStepsByBus(steps: readonly ResolvedStep[]): ResolvedStep[][] {
   return groups;
 }
 
+/**
+ * Serializes access per endpoint. Acquiring leases in sorted endpoint-name order
+ * lets a multi-endpoint action hold every controller it touches without deadlocking
+ * against another action that visits the same endpoints in another order.
+ */
+class EndpointLeasePool {
+  private readonly tails = new Map<string, Promise<void>>();
+
+  async acquire(names: readonly string[]): Promise<() => void> {
+    const sorted = Array.from(new Set(names)).sort();
+    const releases: (() => void)[] = [];
+    for (const name of sorted) {
+      const previous = this.tails.get(name) ?? Promise.resolve();
+      let release!: () => void;
+      const next = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const tail = previous.then(() => next);
+      this.tails.set(name, tail);
+      await previous;
+      releases.push(() => {
+        release();
+        if (this.tails.get(name) === tail) {
+          this.tails.delete(name);
+        }
+      });
+    }
+    return () => {
+      for (let index = releases.length - 1; index >= 0; index -= 1) {
+        releases[index]?.();
+      }
+    };
+  }
+}
+
+function actionEndpointNames(action: ProfileAction): string[] {
+  const names = new Set<string>();
+  for (const step of action.steps) {
+    if (step.requestId !== undefined) continue;
+    const endpoint = step.endpoint ?? action.endpoint;
+    if (endpoint !== undefined) {
+      names.add(endpoint);
+    }
+  }
+  return Array.from(names).sort();
+}
+
 export class ActionController {
   private readonly scheduled = new Set<Timer>();
+  private readonly endpointLeases = new EndpointLeasePool();
 
   constructor(
     private readonly dbc: DbcController,
@@ -164,26 +212,31 @@ export class ActionController {
     action: ProfileAction,
     options: RunActionOptions = {},
   ): Promise<ActionRunResult> {
-    if (options.wakeFirst === true && action.name !== ECU_WAKE_ACTION) {
-      const wakeAction = this.resolveEcuWakeAction();
-      if (wakeAction !== undefined) {
-        return this.runAfterEcuWake(action, wakeAction);
-      }
-    }
-
+    const release = await this.endpointLeases.acquire(actionEndpointNames(action));
     try {
-      return await this.runSteps(action);
-    } catch (error: unknown) {
-      if (!isSilentBusError(error) || action.name === ECU_WAKE_ACTION) {
-        throw error;
+      if (options.wakeFirst === true && action.name !== ECU_WAKE_ACTION) {
+        const wakeAction = this.resolveEcuWakeAction();
+        if (wakeAction !== undefined) {
+          return await this.runAfterEcuWake(action, wakeAction);
+        }
       }
 
-      const wakeAction = this.resolveEcuWakeAction();
-      if (wakeAction === undefined) {
-        throw error;
-      }
+      try {
+        return await this.runSteps(action);
+      } catch (error: unknown) {
+        if (!isSilentBusError(error) || action.name === ECU_WAKE_ACTION) {
+          throw error;
+        }
 
-      return this.runAfterEcuWake(action, wakeAction);
+        const wakeAction = this.resolveEcuWakeAction();
+        if (wakeAction === undefined) {
+          throw error;
+        }
+
+        return await this.runAfterEcuWake(action, wakeAction);
+      }
+    } finally {
+      release();
     }
   }
 

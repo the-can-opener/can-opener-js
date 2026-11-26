@@ -264,12 +264,20 @@ function lowerAddressing(addressing: NonNullable<Endpoint["addressing"]>, path: 
 function lowerProperty(path: string, property: Property, context: Context): ProfileProperty {
   const signal = property.read?.signal;
   const query = property.read?.query;
+  const readConstraints = lowerConstraints(property.read?.constraints);
+  const loweredSignal = signal != null ? lowerSignal(path, signal, context) : undefined;
+  const loweredQuery = query != null ? lowerPropertyQuery(path, query, context) : undefined;
   return {
     path,
     ...vssLeaf(path),
     ...(property.aliases !== undefined && property.aliases.length > 0 ? { aliases: property.aliases } : {}),
-    ...(signal != null ? { signal: lowerSignal(path, signal, context) } : {}),
-    ...(query != null ? { query: lowerPropertyQuery(path, query, context) } : {}),
+    ...(readConstraints !== undefined ? { readConstraints } : {}),
+    ...(loweredSignal !== undefined
+      ? { signal: readConstraints !== undefined ? { ...loweredSignal, constraints: readConstraints } : loweredSignal }
+      : {}),
+    ...(loweredQuery !== undefined
+      ? { query: readConstraints !== undefined ? { ...loweredQuery, constraints: readConstraints } : loweredQuery }
+      : {}),
     ...(property.write != null ? { write: lowerWrite(path, property.write, context) } : {}),
   };
 }
@@ -397,8 +405,20 @@ function lowerQuery(
   };
 }
 
+function lowerConstraints(raw: unknown): ProfileNumberInput | undefined {
+  const constraints = raw as ProfileNumberInput | null | undefined;
+  if (constraints == null) {
+    return undefined;
+  }
+  return {
+    ...(constraints.min != null ? { min: constraints.min } : {}),
+    ...(constraints.max != null ? { max: constraints.max } : {}),
+    ...(constraints.step != null ? { step: constraints.step } : {}),
+  };
+}
+
 function lowerWrite(path: string, write: Write, context: Context): ProfileWrite {
-  const constraints = write.constraints as ProfileNumberInput | null | undefined;
+  const constraints = lowerConstraints(write.constraints);
   return {
     ...("cases" in write
       ? {
@@ -407,28 +427,34 @@ function lowerWrite(path: string, write: Write, context: Context): ProfileWrite 
           ),
         }
       : { direct: lowerBody(path, write, context) }),
-    ...(constraints != null
-      ? {
-          constraints: {
-            ...(constraints.min != null ? { min: constraints.min } : {}),
-            ...(constraints.max != null ? { max: constraints.max } : {}),
-            ...(constraints.step != null ? { step: constraints.step } : {}),
-          },
-        }
-      : {}),
+    ...(constraints !== undefined ? { constraints } : {}),
   };
 }
 
-/** Lowers a write case, a direct write, or a named action. Sequence calls run on the caller's endpoint. */
+/**
+ * Lowers a write case, a direct write, or a named action.
+ * A called sequence may name its own `endpoint`, which applies to its requests
+ * and nested calls until a callee names another; a steps body may omit `endpoint`
+ * when every request resolves through a sequence endpoint.
+ */
 function lowerBody(name: string, body: WriteBody, context: Context): ProfileAction {
-  const endpoint = resolveEndpoint(name, body.endpoint, context);
+  const callerEndpoint = body.endpoint ?? undefined;
+  if (callerEndpoint !== undefined) {
+    resolveEndpoint(name, callerEndpoint, context);
+  }
   if (body.repeat != null) {
-    return { name, endpoint: body.endpoint, steps: [], unavailable: "repeat writes are not supported" };
+    if (callerEndpoint === undefined) {
+      throw new VirtualVehicleError(`${name} requires an endpoint`);
+    }
+    return { name, endpoint: callerEndpoint, steps: [], unavailable: "repeat writes are not supported" };
+  }
+  if (body.steps == null && callerEndpoint === undefined) {
+    throw new VirtualVehicleError(`${name} requires an endpoint`);
   }
 
   const steps: RequestStep[] = [];
   let unavailable: string | undefined;
-  const expand = (items: readonly Step[], depth: number): void => {
+  const expand = (items: readonly Step[], activeEndpointName: string | undefined, depth: number): void => {
     for (const step of items) {
       if ("call" in step) {
         const sequence = context.composed.sequences[step.call];
@@ -438,19 +464,28 @@ function lowerBody(name: string, body: WriteBody, context: Context): ProfileActi
         if (depth >= MAX_CALL_DEPTH) {
           throw new VirtualVehicleError(`${name} nests more than ${MAX_CALL_DEPTH} sequence calls`);
         }
-        expand(sequence.steps, depth + 1);
+        const sequenceEndpoint = sequence.endpoint ?? undefined;
+        if (sequenceEndpoint !== undefined) {
+          resolveEndpoint(`sequences.${step.call}`, sequenceEndpoint, context);
+        }
+        expand(sequence.steps, sequenceEndpoint ?? activeEndpointName, depth + 1);
       } else if ("wait_ms" in step) {
         const previous = steps.at(-1);
         if (previous !== undefined) {
           previous.delayMs = (previous.delayMs ?? 0) + step.wait_ms;
         }
       } else {
+        if (activeEndpointName === undefined) {
+          throw new VirtualVehicleError(`${name} has a request with no endpoint`);
+        }
+        const endpoint = resolveEndpoint(name, activeEndpointName, context);
         const request = lowerRequest(step.request, endpoint, name);
         if ("unavailable" in request) {
           unavailable ??= request.unavailable;
           continue;
         }
         steps.push({
+          ...(activeEndpointName !== callerEndpoint ? { endpoint: activeEndpointName } : {}),
           send: request.send,
           ...(request.fields.length > 0 ? { fields: request.fields } : {}),
           ...(step.expect != null ? { expect: lowerPattern(step.expect, name) } : {}),
@@ -458,11 +493,15 @@ function lowerBody(name: string, body: WriteBody, context: Context): ProfileActi
       }
     }
   };
-  expand(body.steps ?? [{ request: body.request, ...(body.expect != null ? { expect: body.expect } : {}) }], 0);
+  expand(
+    body.steps ?? [{ request: body.request, ...(body.expect != null ? { expect: body.expect } : {}) }],
+    callerEndpoint,
+    0,
+  );
 
   return {
     name,
-    endpoint: body.endpoint,
+    ...(callerEndpoint !== undefined ? { endpoint: callerEndpoint } : {}),
     steps,
     ...(unavailable !== undefined ? { unavailable } : {}),
   };

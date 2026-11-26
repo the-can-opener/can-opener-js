@@ -1,4 +1,4 @@
-import type { ProfileValueNormalization } from "./types.js";
+import type { ProfileNumberInput, ProfileValueNormalization } from "./types.js";
 
 /** Multiplies a value in the first unit into the second. */
 const UNIT_FACTORS: Record<string, number> = {
@@ -40,4 +40,34 @@ export function applyValueNormalization(
     return result * (UNIT_FACTORS[`${sourceUnit}>${normalize.unit}`] ?? 1);
   }
   return result;
+}
+
+/**
+ * Checks whether a decoded numeric observation lies inside declared `read.constraints`
+ * (`min`, `max`, and `step` grid). Out-of-domain observations are invalid and must not
+ * be clamped or published.
+ */
+export function isWithinNumericConstraints(
+  value: unknown,
+  constraints: ProfileNumberInput | undefined,
+): boolean {
+  if (constraints === undefined || typeof value !== "number") {
+    return true;
+  }
+  if (!Number.isFinite(value)) {
+    return false;
+  }
+  if (constraints.min !== undefined && value < constraints.min) {
+    return false;
+  }
+  if (constraints.max !== undefined && value > constraints.max) {
+    return false;
+  }
+  if (constraints.step !== undefined && constraints.step > 0) {
+    const steps = (value - (constraints.min ?? 0)) / constraints.step;
+    if (Math.abs(steps - Math.round(steps)) > 1e-9) {
+      return false;
+    }
+  }
+  return true;
 }

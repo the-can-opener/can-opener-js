@@ -4,7 +4,7 @@ import { VirtualVehicleError } from "../errors.js";
 import type { CapabilityRegistry } from "../profile/CapabilityRegistry.js";
 import { decodeField } from "../profile/decode.js";
 import { isotpAddressingFields } from "../profile/isotpAddressing.js";
-import { applyValueNormalization } from "../profile/normalize.js";
+import { applyValueNormalization, isWithinNumericConstraints } from "../profile/normalize.js";
 import {
   alignExpectedPrefix,
   assertExpectedResponse,
@@ -191,6 +191,11 @@ export class QueryController {
   }
 
   private decodeProfileQuery(query: ProfileQuery, payload: CanPayload): unknown {
+    const value = this.decodeProfileQueryValue(query, payload);
+    return isWithinNumericConstraints(value, query.constraints) ? value : undefined;
+  }
+
+  private decodeProfileQueryValue(query: ProfileQuery, payload: CanPayload): unknown {
     const decoder = query.decoder;
     if (decoder === undefined) {
       return applyValueNormalization(stripExpectedPrefix(query.expect, payload), query.normalize);

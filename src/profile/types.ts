@@ -226,6 +226,8 @@ export interface ProfileQuery {
   length?: number;
   timeoutMs?: number;
   normalize?: ProfileValueNormalization;
+  /** Narrowed numeric observation domain (`read.constraints`). */
+  constraints?: ProfileNumberInput;
   /** Named queries only: the declared datatype and unit of the result. */
   datatype?: string;
   unit?: string;
@@ -285,6 +287,8 @@ interface ProfileSignalBase {
   name: string;
   /** Logical CAN controller. Omitted values default to bus 0. */
   bus?: number;
+  /** Narrowed numeric observation domain (`read.constraints`). */
+  constraints?: ProfileNumberInput;
 }
 
 export interface ProfileDbcSignal extends ProfileSignalBase {
@@ -326,6 +330,8 @@ export interface ProfileProperty {
   allowed?: string[];
   /** Legacy names the package declares for this property. */
   aliases?: string[];
+  /** Narrowed numeric observation domain (`read.constraints`). */
+  readConstraints?: ProfileNumberInput;
   /** Passive read from broadcast CAN traffic. */
   signal?: ProfileMonitorSignal;
   /** Active read: a request sent to an ECU. */

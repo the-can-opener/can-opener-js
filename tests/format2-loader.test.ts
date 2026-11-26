@@ -451,4 +451,359 @@ describe("format 2 loader", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("manifest 2 is not loaded"));
     warn.mockRestore();
   });
+
+  it("supports format 2.4 sequence endpoints, nested inheritance, and omitting caller endpoint", async () => {
+    const manifest = [
+      "manifest: 1",
+      "format: 2",
+      "id: org.example.multi-endpoint",
+      "version: 1.0.0",
+      "name: Multi endpoint",
+      "vss: '6.1'",
+      "channels:",
+      "  can0:",
+      "    protocol: can",
+      "    bitrate: 500000",
+      "  can1:",
+      "    protocol: can",
+      "    bitrate: 500000",
+      "endpoints:",
+      "  abs:",
+      "    channel: can0",
+      "    protocol: isotp",
+      "    tx: '7E0'",
+      "    rx: ['7E8']",
+      "    id_format: standard",
+      "    timeout_ms: 300",
+      "  bcm:",
+      "    channel: can1",
+      "    protocol: isotp",
+      "    tx: '745'",
+      "    rx: ['765']",
+      "    id_format: standard",
+      "    timeout_ms: 300",
+      "  lamps:",
+      "    channel: can0",
+      "    protocol: can",
+      "    tx: '358'",
+      "    id_format: standard",
+      "sequences:",
+      "  abs-session:",
+      "    endpoint: abs",
+      "    steps:",
+      "      - request: '10 03'",
+      "        expect: { prefix: '50 03' }",
+      "  bcm-session:",
+      "    endpoint: bcm",
+      "    steps:",
+      "      - request: '10 81'",
+      "        expect: { prefix: '50 81' }",
+      "  lamp-wake:",
+      "    endpoint: lamps",
+      "    steps:",
+      "      - call: lamp-bytes",
+      "  lamp-bytes:",
+      "    steps:",
+      "      - request: 'AA BB'",
+      "actions:",
+      "  PREPARE_NETWORK:",
+      "    description: Open sessions on ABS and BCM, then wake lamps.",
+      "    deadline_ms: 1000",
+      "    steps:",
+      "      - call: abs-session",
+      "      - call: bcm-session",
+      "      - call: lamp-wake",
+      "  BCM_WITH_ABS_PREP:",
+      "    description: Override endpoint in a sequence, then resume caller endpoint.",
+      "    endpoint: bcm",
+      "    steps:",
+      "      - call: abs-session",
+      "      - request: '30 01'",
+      "        expect: { prefix: '70 01' }",
+      "properties:",
+      "  Vehicle.Body.Horn.IsActive:",
+      "    write:",
+      "      cases:",
+      "        'true':",
+      "          deadline_ms: 1000",
+      "          steps:",
+      "            - call: lamp-wake",
+      "            - call: bcm-session",
+    ].join("\n");
+
+    const source = { name: "multi/vehicle.yaml", content: manifest, dbcFiles: [] };
+    const [profile] = new ProfileLoader().load([source]);
+    const prepare = profile?.actions.find((action) => action.name === "PREPARE_NETWORK");
+    expect(prepare?.endpoint).toBeUndefined();
+    expect(prepare?.steps.map((step) => step.endpoint)).toEqual(["abs", "bcm", "lamps"]);
+    // ISO-TP steps carry the single-frame PCI byte; raw CAN step does not.
+    expect(prepare?.steps.map((step) => Array.from(step.send))).toEqual([
+      [0x02, 0x10, 0x03],
+      [0x02, 0x10, 0x81],
+      [0xaa, 0xbb],
+    ]);
+
+    const mixed = profile?.actions.find((action) => action.name === "BCM_WITH_ABS_PREP");
+    expect(mixed?.endpoint).toBe("bcm");
+    expect(mixed?.steps.map((step) => step.endpoint)).toEqual(["abs", undefined]);
+
+    const { car, transport } = await connect({ source, fixtures: "" }, [
+      { data: hexBytes("50 03") },
+      { data: hexBytes("50 81") },
+      { data: hexBytes("50 03") },
+      { data: hexBytes("70 01") },
+      { data: hexBytes("50 81") },
+    ]);
+
+    await expect(car.invoke("PREPARE_NETWORK")).resolves.toBe("acknowledged");
+    expect(transport.requests.map((req) => ({ canId: req.txFrame.canId, bus: req.txFrame.bus ?? 0 }))).toEqual([
+      { canId: 0x7e0, bus: 0 },
+      { canId: 0x745, bus: 1 },
+      { canId: 0x358, bus: 0 },
+    ]);
+
+    await expect(car.invoke("BCM_WITH_ABS_PREP")).resolves.toBe("acknowledged");
+    expect(transport.requests.slice(3).map((req) => req.txFrame.canId)).toEqual([0x7e0, 0x745]);
+
+    await expect(car.set("Vehicle.Body.Horn.IsActive", true)).resolves.toBe("acknowledged");
+    expect(transport.requests.slice(5).map((req) => req.txFrame.canId)).toEqual([0x358, 0x745]);
+  });
+
+  it("checks frame limits against the sequence endpoint and rejects unresolved endpoints", async () => {
+    const baseHeader = [
+      "manifest: 1",
+      "format: 2",
+      "id: org.example.seq-errors",
+      "version: 1.0.0",
+      "name: Sequence errors",
+      "vss: '6.1'",
+      "endpoints:",
+      "  ecu:",
+      "    protocol: isotp",
+      "    tx: '700'",
+      "    rx: ['708']",
+      "    id_format: standard",
+      "  lamps:",
+      "    protocol: can",
+      "    tx: '358'",
+      "    id_format: standard",
+    ];
+
+    const tooLongManifest = [
+      ...baseHeader,
+      "sequences:",
+      "  too-long:",
+      "    endpoint: lamps",
+      "    steps:",
+      "      - request: '01 02 03 04 05 06 07 08 09'",
+      "actions:",
+      "  PAIR:",
+      "    endpoint: ecu",
+      "    steps:",
+      "      - call: too-long",
+    ].join("\n");
+    const { car } = await connect({
+      source: { name: "long/vehicle.yaml", content: tooLongManifest, dbcFiles: [] },
+      fixtures: "",
+    });
+    await expect(car.invoke("PAIR")).rejects.toThrow(
+      "PAIR is unavailable: a 9-byte request is longer than one classic CAN frame",
+    );
+
+    const missingStepEndpoint = [
+      ...baseHeader,
+      "actions:",
+      "  BARE:",
+      "    steps:",
+      "      - request: '01'",
+    ].join("\n");
+    expect(() =>
+      new ProfileLoader().load([{ name: "bare/vehicle.yaml", content: missingStepEndpoint, dbcFiles: [] }]),
+    ).toThrow(/has a request with no endpoint/u);
+
+    const missingShorthandEndpoint = [
+      ...baseHeader,
+      "actions:",
+      "  SHORTHAND:",
+      "    request: '01'",
+    ].join("\n");
+    expect(() =>
+      new ProfileLoader().load([{ name: "shorthand/vehicle.yaml", content: missingShorthandEndpoint, dbcFiles: [] }]),
+    ).toThrow(/requires an endpoint/u);
+
+    const undeclaredSeqEndpoint = [
+      ...baseHeader,
+      "sequences:",
+      "  broken:",
+      "    endpoint: missing",
+      "    steps:",
+      "      - wait_ms: 10",
+      "actions:",
+      "  RUN:",
+      "    steps:",
+      "      - call: broken",
+    ].join("\n");
+    expect(() =>
+      new ProfileLoader().load([{ name: "missing/vehicle.yaml", content: undeclaredSeqEndpoint, dbcFiles: [] }]),
+    ).toThrow(/uses endpoint missing, which is not declared/u);
+  });
+
+  it("leases every endpoint of a multi-endpoint action in name order without interleaving or deadlock", async () => {
+    const manifest = [
+      "manifest: 1",
+      "format: 2",
+      "id: org.example.leases",
+      "version: 1.0.0",
+      "name: Leases",
+      "vss: '6.1'",
+      "endpoints:",
+      "  abs:",
+      "    protocol: isotp",
+      "    tx: '7E0'",
+      "    rx: ['7E8']",
+      "    id_format: standard",
+      "  bcm:",
+      "    protocol: isotp",
+      "    tx: '745'",
+      "    rx: ['765']",
+      "    id_format: standard",
+      "sequences:",
+      "  abs-step:",
+      "    endpoint: abs",
+      "    steps:",
+      "      - request: '10 03'",
+      "        expect: { prefix: '50 03' }",
+      "  bcm-step:",
+      "    endpoint: bcm",
+      "    steps:",
+      "      - request: '10 81'",
+      "        expect: { prefix: '50 81' }",
+      "actions:",
+      "  ABS_THEN_BCM:",
+      "    steps:",
+      "      - call: abs-step",
+      "      - call: bcm-step",
+      "  BCM_THEN_ABS:",
+      "    steps:",
+      "      - call: bcm-step",
+      "      - call: abs-step",
+    ].join("\n");
+
+    const order: string[] = [];
+    const resolvers: (() => void)[] = [];
+    class DeferredTransport extends MockTransport {
+      override async sendRequest(req: VehicleRequest): Promise<CanPayload | undefined> {
+        const tag = `${req.signalName}:${req.txFrame.canId.toString(16).toUpperCase()}`;
+        order.push(`start:${tag}`);
+        await new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        });
+        order.push(`end:${tag}`);
+        return req.txFrame.canId === 0x7e0 ? hexBytes("50 03") : hexBytes("50 81");
+      }
+    }
+
+    const transport = new DeferredTransport();
+    const car = await new VirtualVehicleManager().connect({
+      id: "car",
+      transport,
+      profiles: [{ name: "leases/vehicle.yaml", content: manifest, dbcFiles: [] }],
+    });
+
+    const flushMicrotasks = async () => {
+      for (let tick = 0; tick < 10; tick += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const first = car.invoke("ABS_THEN_BCM");
+    const second = car.invoke("BCM_THEN_ABS");
+
+    // Pump microtasks and release each in-flight request one by one.
+    // Only one step may be in flight at any time because both actions lease [abs, bcm].
+    for (let step = 0; step < 4; step += 1) {
+      await flushMicrotasks();
+      expect(resolvers).toHaveLength(1);
+      resolvers.shift()?.();
+    }
+
+    await expect(first).resolves.toBe("acknowledged");
+    await expect(second).resolves.toBe("acknowledged");
+    expect(order).toEqual([
+      "start:ABS_THEN_BCM:7E0",
+      "end:ABS_THEN_BCM:7E0",
+      "start:ABS_THEN_BCM:745",
+      "end:ABS_THEN_BCM:745",
+      "start:BCM_THEN_ABS:745",
+      "end:BCM_THEN_ABS:745",
+      "start:BCM_THEN_ABS:7E0",
+      "end:BCM_THEN_ABS:7E0",
+    ]);
+  });
+
+  it("rejects out-of-domain signal and query observations declared by read.constraints", async () => {
+    const manifest = [
+      "manifest: 1",
+      "format: 2",
+      "id: org.example.read-constraints",
+      "version: 1.0.0",
+      "name: Read constraints",
+      "vss: '6.1'",
+      "endpoints:",
+      "  obd:",
+      "    protocol: isotp",
+      "    tx: '7E0'",
+      "    rx: ['7E8']",
+      "    id_format: standard",
+      "properties:",
+      "  Vehicle.Powertrain.CombustionEngine.Speed:",
+      "    read:",
+      "      signal:",
+      "        id: '100'",
+      "        id_format: standard",
+      "        length: 2",
+      "        decode: { byte: 0, bytes: 2, type: uint, endian: big }",
+      "      constraints: { min: 0, max: 8000, step: 10 }",
+      "  Vehicle.Speed:",
+      "    read:",
+      "      query:",
+      "        endpoint: obd",
+      "        request: '01 0D'",
+      "        response: { prefix: '41 0D', min_data_bytes: 1 }",
+      "        decode: { byte: 0, bytes: 1, type: uint }",
+      "      constraints: { min: 0, max: 200 }",
+    ].join("\n");
+
+    const source = { name: "constraints/vehicle.yaml", content: manifest, dbcFiles: [] };
+    const [profile] = new ProfileLoader().load([source]);
+    expect(
+      profile?.properties.find((property) => property.path === "Vehicle.Powertrain.CombustionEngine.Speed")
+        ?.readConstraints,
+    ).toEqual({ min: 0, max: 8000, step: 10 });
+
+    const { car, transport } = await connect({ source, fixtures: "" }, [
+      // 250 km/h exceeds max 200 -> invalid, not published
+      { data: hexBytes("41 0D FA") },
+      // 120 km/h within bounds -> valid
+      { data: hexBytes("41 0D 78") },
+    ]);
+
+    await car.subscribe("Vehicle.Powertrain.CombustionEngine.Speed");
+    // 9000 (0x2328) exceeds max 8000 -> ignored
+    transport.emitFrame({ canId: 0x100, dlc: 2, data: Uint8Array.from([0x23, 0x28]) });
+    expect(car.state.get("Vehicle.Powertrain.CombustionEngine.Speed")).toBeUndefined();
+    // 1005 (0x03ED) is off step grid of 10 -> ignored
+    transport.emitFrame({ canId: 0x100, dlc: 2, data: Uint8Array.from([0x03, 0xed]) });
+    expect(car.state.get("Vehicle.Powertrain.CombustionEngine.Speed")).toBeUndefined();
+    // 2500 (0x09C4) is valid -> published
+    transport.emitFrame({ canId: 0x100, dlc: 2, data: Uint8Array.from([0x09, 0xc4]) });
+    expect(car.state.get("Vehicle.Powertrain.CombustionEngine.Speed")).toBe(2500);
+
+    // Query out-of-range observation returns undefined and does not publish.
+    await expect(car.read("Vehicle.Speed")).resolves.toBeUndefined();
+    expect(car.state.get("Vehicle.Speed")).toBeUndefined();
+    // Valid query observation returns and publishes.
+    await expect(car.read("Vehicle.Speed")).resolves.toBe(120);
+    expect(car.state.get("Vehicle.Speed")).toBe(120);
+  });
 });

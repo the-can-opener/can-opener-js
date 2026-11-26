@@ -73,7 +73,7 @@ export type Step =
   | { wait_ms: number };
 
 export type WriteBody = {
-  endpoint: string;
+  endpoint?: string | null;
   request?: unknown;
   expect?: unknown;
   steps?: Step[] | null;
@@ -127,6 +127,7 @@ export type Read = {
   signal?: DbcSignalBinding | InlineSignalBinding | SourceRefBinding | null;
   query?: InlineQueryBinding | SourceRefBinding | null;
   policy?: unknown;
+  constraints?: unknown;
 };
 
 export type Property = {
@@ -156,7 +157,10 @@ export type Source =
       interval_ms?: number | null;
     };
 
-export type Sequence = { steps: Step[] };
+export type Sequence = {
+  endpoint?: string | null;
+  steps: Step[];
+};
 
 export type NamedQuery = {
   description: string;
